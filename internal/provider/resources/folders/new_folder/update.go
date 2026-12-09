@@ -60,12 +60,23 @@ func (r *NewFolderResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 
-	// Link the records to the folder.
-	folderUID := plan.Id.ValueString()
-	unlinkFn := func(record string) error {
-		return commonfolderutils.UnlinkRecordNsf(ctx, r.ApiManager, CmdNsfRm, folderUID, record)
+	// Link the records to the folder. `records` is Optional+Computed, so when it
+	// is omitted from the configuration the framework plans it as unknown on any
+	// update. That means "not managed", not "empty": treating it as an empty set
+	// would unlink every record from the folder.
+	if !plan.Records.IsUnknown() {
+		folderUID := plan.Id.ValueString()
+		unlinkFn := func(record string) error {
+			return commonfolderutils.UnlinkRecordNsf(ctx, r.ApiManager, CmdNsfRm, folderUID, record)
+		}
+		if err := commonfolderutils.SyncFolderRecords(ctx, r.ApiManager, CmdNsfLn, folderUID, plan.Records, state.Records, unlinkFn); err != nil {
+			resp.Diagnostics.AddError(commonfolderutils.ErrSummaryUpdateFailed, err.Error())
+			return
+		}
 	}
-	if err := commonfolderutils.SyncFolderRecords(ctx, r.ApiManager, CmdNsfLn, folderUID, plan.Records, state.Records, unlinkFn); err != nil {
+
+	// Re-read like Create so the Optional+Computed `records` is known after apply.
+	if err := refreshFolderFromApi(ctx, r, &plan); err != nil {
 		resp.Diagnostics.AddError(commonfolderutils.ErrSummaryUpdateFailed, err.Error())
 		return
 	}
