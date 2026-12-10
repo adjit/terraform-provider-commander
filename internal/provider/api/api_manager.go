@@ -4,6 +4,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -195,7 +196,8 @@ func handleAPIErrorResponse(resp *http.Response) error {
 			return fmt.Errorf("queue is full (503): service unavailable, please try again later")
 
 		case http.StatusTooManyRequests: // 429 - Rate limit exceeded
-			return fmt.Errorf("rate limit exceeded (429): too many requests, please retry after some time")
+			// Says whether it was Service Mode's own limit or Keeper's throttle (rate_limit.go).
+			return rateLimitError(bodyBytes)
 
 		case http.StatusNotFound: // 404 - Request ID not found
 			return fmt.Errorf("request id not found (404)")
@@ -377,6 +379,17 @@ func (a *ApiManager) doWithRetry(ctx context.Context, buildReq func() (*http.Req
 		}
 		if !isRetryableStatus(resp.StatusCode) || attempt >= maxAttempts {
 			return resp, nil
+		}
+		// A 429 whose body is a command's own throttled result (stored by
+		// Service Mode and returned by GET /result/<id>) comes back the same
+		// every time: return it at once instead of asking again (rate_limit.go).
+		if resp.StatusCode == http.StatusTooManyRequests {
+			body, rerr := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			if rerr == nil && isKeeperThrottleBody(body) {
+				return resp, nil
+			}
 		}
 
 		wait := interval
