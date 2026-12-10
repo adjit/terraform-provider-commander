@@ -161,6 +161,14 @@ func UnlinkRecordNsf(ctx context.Context, apiManager *api.ApiManager, rmCmd, fol
 	return nil
 }
 
+// IsRemoveAccessDenied reports whether err is Keeper's REMOVE_ERROR_ACCESS_DENIED.
+// Keeper also answers it when asked to unlink a record that is not linked to the
+// folder, so callers that unlink can check whether the record is still linked
+// before treating it as a real refusal.
+func IsRemoveAccessDenied(err error) bool {
+	return err != nil && strings.Contains(strings.ToUpper(err.Error()), "REMOVE_ERROR_ACCESS_DENIED")
+}
+
 // UnlinkRecordFromFolderFn is the strategy the caller supplies to SyncFolderRecords for
 // the unlink half of the reconcile. Use UnlinkRecord (classic, path-based) or
 // UnlinkRecordNsf (nsf-rm, flag-based) when binding the closure, or roll your
