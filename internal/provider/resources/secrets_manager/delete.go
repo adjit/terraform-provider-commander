@@ -24,7 +24,7 @@ func (r *SecretsManagerAppResource) Delete(ctx context.Context, req resource.Del
 	}
 
 	command := fmt.Sprintf("%s remove '%s' --force", CmdPrefix, state.Id.ValueString())
-	_, err := r.ApiManager.ExecuteCommand(ctx, command, "Unable to remove Secrets Manager application")
+	_, err := r.ApiManager.ExecuteDeleteCommand(ctx, command, "Unable to remove Secrets Manager application")
 	if err != nil {
 		resp.Diagnostics.AddError("Delete Secrets Manager App Failed", err.Error())
 		return

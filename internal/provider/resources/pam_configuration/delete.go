@@ -40,7 +40,7 @@ func (r *PamConfigurationResource) Delete(ctx context.Context, req resource.Dele
 	}
 
 	command := buildPamConfigRemoveCommand(id)
-	if _, err := r.ApiManager.ExecuteCommand(ctx, command, ErrOpDeletePamConfig); err != nil {
+	if _, err := r.ApiManager.ExecuteDeleteCommand(ctx, command, ErrOpDeletePamConfig); err != nil {
 		resp.Diagnostics.AddError(ErrSummaryDeleteFailed, err.Error())
 		return
 	}

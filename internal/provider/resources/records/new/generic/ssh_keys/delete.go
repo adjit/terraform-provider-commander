@@ -32,7 +32,7 @@ func (r *SshKeysResource) Delete(ctx context.Context, req resource.DeleteRequest
 		return
 	}
 	cmd := fmt.Sprintf("%s '%s' %s", utils.CmdNsfRecordDelete, id, utils.FlagForce)
-	if _, err := r.ApiManager.ExecuteCommand(ctx, cmd, utils.ErrDetailRecordDeleteFailed); err != nil {
+	if _, err := r.ApiManager.ExecuteDeleteCommand(ctx, cmd, utils.ErrDetailRecordDeleteFailed); err != nil {
 		resp.Diagnostics.AddError(utils.ErrSummaryRecordDeleteFailed, err.Error())
 		return
 	}

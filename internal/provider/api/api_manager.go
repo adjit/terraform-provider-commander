@@ -36,8 +36,10 @@ var ErrAlreadyExists = errors.New("resource already exists")
 // name doesn't exist. "not found" alone missed real-world Commander wording
 // like "Cannot find any Nested Share Folder object with UID ...", which left
 // Read() treating an out-of-band-deleted resource as a hard error forever
-// instead of removing it from state.
-var notFoundPhrases = []string{"not found", "cannot find"}
+// instead of removing it from state. nsf-get words a record or folder that is
+// not in the vault as `Cannot resolve "<uid>" by name`, which is how a deleted
+// object looks to Read().
+var notFoundPhrases = []string{"not found", "cannot find", "cannot resolve"}
 
 // isNotFoundMessage reports whether errorMsg indicates a missing resource,
 // matching any known Commander not-found phrasing case-insensitively.

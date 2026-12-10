@@ -34,7 +34,7 @@ func (r *NewFolderResource) Delete(ctx context.Context, req resource.DeleteReque
 	}
 
 	command := fmt.Sprintf("%s '%s' %s %s", CmdNsfRmdir, state.Id.ValueString(), utils.FlagForce, utils.FlagQuiet)
-	if _, err := r.ApiManager.ExecuteCommand(ctx, command, folderutils.ErrOpDelete); err != nil {
+	if _, err := r.ApiManager.ExecuteDeleteCommand(ctx, command, folderutils.ErrOpDelete); err != nil {
 		resp.Diagnostics.AddError(folderutils.ErrSummaryDeleteFailed, err.Error())
 		return
 	}
