@@ -30,7 +30,7 @@ func (r *PamDirectoryResource) Delete(ctx context.Context, req resource.DeleteRe
 	}
 
 	command := fmt.Sprintf("%s '%s' %s", utils.CmdRecordDelete, state.Id.ValueString(), utils.FlagForce)
-	if _, err := r.ApiManager.ExecuteCommand(ctx, command, utils.ErrDetailRecordDeleteFailed); err != nil {
+	if _, err := r.ApiManager.ExecuteDeleteCommand(ctx, command, utils.ErrDetailRecordDeleteFailed); err != nil {
 		resp.Diagnostics.AddError(utils.ErrSummaryRecordDeleteFailed, err.Error())
 		return
 	}
