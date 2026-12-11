@@ -44,20 +44,23 @@ func (r *NewFolderResource) Create(ctx context.Context, req resource.CreateReque
 
 	data.Id = types.StringValue(string(apiResp.Message))
 
+	// From here on the folder exists in Keeper. A later failure must still save it
+	// to state (Terraform then marks it tainted) rather than leave it orphaned.
+
 	// Sync the share permissions - share the folder to the users in the share block.
 	if err := new_share.SyncSharePermissions(ctx, r.ApiManager, new_share.CmdNsfShareFolder, data.Id.ValueString(), data.Share, types.MapNull(new_share.ShareEntryAttrType)); err != nil {
-		resp.Diagnostics.AddError(folderutils.ErrSummaryCreateFailed, err.Error())
+		r.saveCreatedFolderAfterError(ctx, &data, resp, err)
 		return
 	}
 
 	// Link the records to the folder.
 	if err := folderutils.LinkRecords(ctx, r.ApiManager, CmdNsfLn, data.Id.ValueString(), data.Records); err != nil {
-		resp.Diagnostics.AddError(folderutils.ErrSummaryCreateFailed, err.Error())
+		r.saveCreatedFolderAfterError(ctx, &data, resp, err)
 		return
 	}
 
 	if err := refreshFolderFromApi(ctx, r, &data); err != nil {
-		resp.Diagnostics.AddError(folderutils.ErrSummaryCreateFailed, err.Error())
+		r.saveCreatedFolderAfterError(ctx, &data, resp, err)
 		return
 	}
 
@@ -80,6 +83,29 @@ func refreshFolderFromApi(ctx context.Context, r *NewFolderResource, data *NewFo
 		data.Records = types.SetNull(types.StringType)
 	}
 	return nil
+}
+
+// saveCreatedFolderAfterError reports cause and still saves the folder, which
+// already exists in Keeper, to state. With an error diagnostic and a non-null
+// state, Terraform records the resource as tainted, so the next apply replaces
+// it instead of failing on an orphaned folder it knows nothing about.
+// `records` is saved as what the folder actually holds (re-read), never the plan.
+func (r *NewFolderResource) saveCreatedFolderAfterError(ctx context.Context, data *NewFolderResourceModel, resp *resource.CreateResponse, cause error) {
+	resp.Diagnostics.AddError(folderutils.ErrSummaryCreateFailed, fmt.Sprintf(
+		"%s\n\nThe folder %s was created and saved in state; Terraform marks it tainted and replaces it on the next apply.",
+		cause, data.Id.ValueString()))
+
+	data.Records = types.SetNull(types.StringType)
+	if err := refreshFolderFromApi(ctx, r, data); err != nil {
+		// Nothing is known about the links: save no records, and no unknown values.
+		data.Records = types.SetNull(types.StringType)
+		if data.FolderLocation.IsUnknown() {
+			data.FolderLocation = types.StringNull()
+		}
+		resp.Diagnostics.AddWarning("Could not re-read the folder after a failed create",
+			fmt.Sprintf("The linked records of folder %s are unknown and were saved as empty: %s", data.Id.ValueString(), err))
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, data)...)
 }
 
 // It creates the nsf directory command and the folder path used as NAME.

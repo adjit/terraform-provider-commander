@@ -799,3 +799,66 @@ func guardResource(t *testing.T, server *httptest.Server) *newfolder.NewFolderRe
 	r.ApiManager.RetryMaxInterval = time.Millisecond
 	return r
 }
+
+// The tainted-replace path: a create that fails part-way saves the folder to
+// state (Terraform marks it tainted), and the next apply replaces it, which
+// runs Delete on the saved state. That Delete must never send nsf-rmdir while
+// the folder still holds R1.
+func TestDeleteGuard_TaintedPartialCreate_ReplaceNeverRmdirsNonEmptyFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		unlinkWorks bool
+	}{
+		{"unlink refused", false},
+		{"unlink works", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newGuardVault()
+			v.exists = false
+			v.failLink = func(record string) bool { return record == "R2" }
+			server := v.start(t)
+			r := guardResource(t, server)
+			sch, objType := getSchema(t)
+
+			plan := tftypes.NewValue(objType, folderValues(nil, []string{"R1", "R2"}))
+			cresp := resource.CreateResponse{State: tfsdk.State{Schema: sch, Raw: tftypes.NewValue(objType, nil)}}
+			r.Create(context.Background(), resource.CreateRequest{Plan: tfsdk.Plan{Schema: sch, Raw: plan}}, &cresp)
+			if !cresp.Diagnostics.HasError() || cresp.State.Raw.IsNull() {
+				t.Fatalf("expected a failed create with the folder saved to state, got %v", cresp.Diagnostics)
+			}
+			var saved savedFolder
+			if diags := cresp.State.Get(context.Background(), &saved); diags.HasError() {
+				t.Fatalf("State.Get: %v", diags)
+			}
+			if saved.Id != fakeFolderID || strings.Join(saved.Records, ",") != "R1" {
+				t.Fatalf("saved state = id %q records %v, want %s with [R1]", saved.Id, saved.Records, fakeFolderID)
+			}
+			v.mu.Lock()
+			if !tc.unlinkWorks {
+				v.rmDenied["R1"] = true
+			}
+			nBefore := len(v.cmds)
+			v.mu.Unlock()
+
+			dresp := &resource.DeleteResponse{State: tfsdk.State{Schema: sch, Raw: cresp.State.Raw.Copy()}}
+			r.Delete(context.Background(), resource.DeleteRequest{State: cresp.State}, dresp)
+			cmds := v.commands()[nBefore:]
+
+			if len(v.trashed) != 0 {
+				t.Fatalf("records trashed with the folder: %v", v.trashed)
+			}
+			if tc.unlinkWorks {
+				if dresp.Diagnostics.HasError() {
+					t.Fatalf("unexpected error: %v", dresp.Diagnostics)
+				}
+				got := strings.Join(guardKinds(cmds), ",")
+				if want := "sync,get,list,shortcut,unlink:R1,sync,get,list,rmdir"; got != want {
+					t.Errorf("commands = %s, want %s", got, want)
+				}
+				return
+			}
+			assertNoRmdir(t, cmds)
+			assertNotDeletedError(t, dresp, "[R1]")
+		})
+	}
+}
