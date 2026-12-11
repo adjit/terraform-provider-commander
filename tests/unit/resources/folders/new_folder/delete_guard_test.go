@@ -24,13 +24,16 @@ const (
 	guardBodyThrottled      = `{"status":"error","error":"Too Many Requests"}`
 	guardBodyAccessDenied   = `{"status":"error","error":"REMOVE_ERROR_ACCESS_DENIED"}`
 	guardBodyInvalidJSON    = `{"status":"error","error":"Invalid JSON response"}`
+	guardBodyQueueFull      = `{"status":"error","error":"queue is full"}`
+	guardBodyServerError    = `{"status":"error","error":"Unexpected error: something broke"}`
+	guardNoShortcutSentence = "No Nested Share Folder shortcut records found"
 	guardBodyFolderNotFound = `{"status":"error","error":"Cannot find any Nested Share Folder object with UID FID-1"}`
 )
 
 // guardVault stands in for Commander Service Mode for the delete guard. It
 // holds one folder (fakeFolderID) with linked records and subfolders, knows
 // which records Commander also has in another folder, and trashes the folder
-// with its linked records on nsf-rmdir, as a real account does.
+// with every record still in it on nsf-rmdir, as a real account does.
 type guardVault struct {
 	mu         sync.Mutex
 	exists     bool
@@ -38,6 +41,15 @@ type guardVault struct {
 	elsewhere  map[string]bool // record is also in another folder
 	subfolders []string
 	trashed    []string // records deleted by nsf-rmdir
+
+	// otherShortcuts are records of other folders that are in two folders,
+	// listed by an unfiltered nsf-shortcut list.
+	otherShortcuts []string
+	// shortcutMode answers the n-th nsf-shortcut (1-based, either form):
+	// "" as Commander does; otherwise see shortcutAnswer.
+	shortcutMode   func(n int) string
+	shortcuts      int
+	beforeShortcut func(n int) // runs, under the lock, before the n-th nsf-shortcut is answered
 
 	// getMode answers the n-th nsf-get (1-based): "" normal, "omit" without
 	// the records key, "garbage" a body that is not a folder.
@@ -89,14 +101,29 @@ func (v *guardVault) apply(cmd string, idx int) (int, []byte) {
 			return v.fail(idx, http.StatusInternalServerError, guardBodyFolderNotFound)
 		}
 	case strings.HasPrefix(cmd, "nsf-shortcut"):
-		any := false
-		for r := range v.linked {
-			if v.elsewhere[r] {
-				any = true
-			}
+		v.shortcuts++
+		n := v.shortcuts
+		if v.beforeShortcut != nil {
+			v.beforeShortcut(n)
 		}
-		if !any { // Commander prints a sentence, Service Mode cannot parse it
-			return v.fail(idx, http.StatusInternalServerError, guardBodyInvalidJSON)
+		mode := ""
+		if v.shortcutMode != nil {
+			mode = v.shortcutMode(n)
+		}
+		jsonForm := strings.Contains(cmd, "--format")
+		switch mode {
+		case "queue-full":
+			return v.fail(idx, http.StatusServiceUnavailable, guardBodyQueueFull)
+		case "server-error":
+			return v.fail(idx, http.StatusInternalServerError, guardBodyServerError)
+		case "invalid-json":
+			return v.fail(idx, http.StatusBadRequest, guardBodyInvalidJSON)
+		case "bad-request-other":
+			return v.fail(idx, http.StatusBadRequest, `{"status":"error","error":"Invalid argument"}`)
+		}
+		if jsonForm && len(v.shortcutRows()) == 0 && mode == "" {
+			// Commander logs a sentence; Service Mode cannot parse it as JSON.
+			return v.fail(idx, http.StatusBadRequest, guardBodyInvalidJSON)
 		}
 	case strings.HasPrefix(cmd, newfolder.CmdNsfRm+" "):
 		rec := recordArg(cmd)
@@ -163,19 +190,96 @@ func (v *guardVault) data(cmd string) (string, interface{}) {
 		}
 		return "ok", rows
 	case strings.HasPrefix(cmd, "nsf-shortcut"):
-		rows := []interface{}{}
-		for _, r := range sortedGuardKeys(v.linked) {
-			if v.elsewhere[r] {
-				rows = append(rows, map[string]interface{}{"record_uid": r, "record_title": "secret title " + r,
-					"folders": []interface{}{
-						map[string]interface{}{"folder_uid": "HOME", "name": "home"},
-						map[string]interface{}{"folder_uid": fakeFolderID, "name": "Engineering"},
-					}})
-			}
+		mode := ""
+		if v.shortcutMode != nil {
+			mode = v.shortcutMode(v.shortcuts)
 		}
-		return "ok", rows
+		return v.shortcutAnswer(strings.Contains(cmd, "--format"), mode)
 	}
 	return "ok", nil
+}
+
+// shortcutRows is what an unfiltered `nsf-shortcut list --format json`
+// lists: every record in two or more folders (call with the lock held).
+func (v *guardVault) shortcutRows() []interface{} {
+	rows := []interface{}{}
+	for _, r := range v.otherShortcuts {
+		rows = append(rows, map[string]interface{}{"record_uid": r, "record_title": "secret title " + r,
+			"folders": []interface{}{
+				map[string]interface{}{"folder_uid": "HOME", "name": "home"},
+				map[string]interface{}{"folder_uid": "OTHER", "name": "other"},
+			}})
+	}
+	for _, r := range sortedGuardKeys(v.linked) {
+		if v.elsewhere[r] {
+			rows = append(rows, map[string]interface{}{"record_uid": r, "record_title": "secret title " + r,
+				"folders": []interface{}{
+					map[string]interface{}{"folder_uid": "HOME", "name": "home"},
+					map[string]interface{}{"folder_uid": fakeFolderID, "name": "Engineering"},
+				}})
+		}
+	}
+	return rows
+}
+
+// shortcutAnswer is the success answer of nsf-shortcut (call with the lock
+// held). Modes: "null" no data; "garbage" a body that is not a list;
+// "no-uid" a row without record_uid; "one-folder" a row with one folder;
+// "not-this-folder" a row for a record of the folder without the folder;
+// "plain-other" a plain answer that is not the sentence; "plain-extra" the
+// sentence with another line; "plain-data" the sentence with data.
+func (v *guardVault) shortcutAnswer(jsonForm bool, mode string) (string, interface{}) {
+	if !jsonForm {
+		switch mode {
+		case "plain-other":
+			return "Record UID   Record Title   Folders", nil
+		case "plain-extra":
+			return guardNoShortcutSentence + `
+Syncing folders`, nil
+		case "plain-data":
+			return guardNoShortcutSentence, []interface{}{}
+		}
+		if len(v.shortcutRows()) == 0 {
+			return guardNoShortcutSentence, nil
+		}
+		return "Record UID   Record Title   Folders", nil
+	}
+	rows := v.shortcutRows()
+	first := ""
+	for _, r := range sortedGuardKeys(v.linked) {
+		first = r
+		break
+	}
+	switch mode {
+	case "null":
+		return "ok", nil
+	case "garbage":
+		return "ok", "No Nested Share Folder shortcut records found"
+	case "no-uid":
+		return "ok", append(rows, map[string]interface{}{"record_title": "secret title X",
+			"folders": []interface{}{map[string]interface{}{"folder_uid": "HOME"}, map[string]interface{}{"folder_uid": "OTHER"}}})
+	case "one-folder":
+		return "ok", append(rows, map[string]interface{}{"record_uid": "X1",
+			"folders": []interface{}{map[string]interface{}{"folder_uid": "HOME"}}})
+	case "not-this-folder":
+		return "ok", []interface{}{map[string]interface{}{"record_uid": first,
+			"folders": []interface{}{map[string]interface{}{"folder_uid": "HOME"}, map[string]interface{}{"folder_uid": "OTHER"}}}}
+	}
+	return "ok", rows
+}
+
+// trashedLinks are records trashed by nsf-rmdir that were also in another
+// folder: the loss the guard exists to prevent.
+func (v *guardVault) trashedLinks() []string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var out []string
+	for _, r := range v.trashed {
+		if v.elsewhere[r] {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func sortedGuardKeys(m map[string]bool) []string {
@@ -233,8 +337,10 @@ func guardKinds(cmds []string) []string {
 			out = append(out, "get")
 		case strings.HasPrefix(c, "nsf-list"):
 			out = append(out, "list")
-		case strings.HasPrefix(c, "nsf-shortcut"):
+		case strings.HasPrefix(c, "nsf-shortcut") && strings.Contains(c, "--format"):
 			out = append(out, "shortcut")
+		case strings.HasPrefix(c, "nsf-shortcut"):
+			out = append(out, "shortcut-plain")
 		case strings.HasPrefix(c, newfolder.CmdNsfRmdir+" "):
 			out = append(out, "rmdir")
 		case strings.HasPrefix(c, newfolder.CmdNsfRm+" "):
@@ -308,7 +414,7 @@ func TestDeleteGuard_VerifyStillShowsRecord_NoRmdirAndStateKept(t *testing.T) {
 	resp, cmds := runDelete(t, v, []string{"R1", "R2"})
 
 	assertNoRmdir(t, cmds)
-	assertNotDeletedError(t, resp, "1 record(s) [R2]", "not empty after unlinking")
+	assertNotDeletedError(t, resp, "1 record(s) [R2]", "after unlinking, it still holds")
 	var got savedFolder
 	if diags := resp.State.Get(context.Background(), &got); diags.HasError() {
 		t.Fatalf("State.Get: %v", diags)
@@ -377,26 +483,212 @@ func TestDeleteGuard_SubfolderPresent_NoRmdirNoUnlink(t *testing.T) {
 	}
 }
 
-func TestDeleteGuard_RecordOnlyInThisFolder_RefusedBeforeAnyUnlink(t *testing.T) {
-	v := newGuardVault("R1", "R2")
-	v.elsewhere["R2"] = false // R2 lives only here
-	resp, cmds := runDelete(t, v, []string{"R1", "R2"})
-	assertNoRmdir(t, cmds)
-	assertNotDeletedError(t, resp, "[R2]", "not shown in any other folder")
-	if n := countCommands(cmds, newfolder.CmdNsfRm+" "); n != 0 {
-		t.Errorf("unlink sent although a record has no other location: %v", guardKinds(cmds))
+// assertDeletedWithOwn checks a successful delete: rmdir last and once, no
+// record of the folder's own unlinked first, and only own records trashed.
+func assertDeletedWithOwn(t *testing.T, v *guardVault, resp *resource.DeleteResponse, cmds []string, own ...string) {
+	t.Helper()
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected error: %v", resp.Diagnostics)
+	}
+	got := guardKinds(cmds)
+	if countCommands(cmds, newfolder.CmdNsfRmdir+" ") != 1 || got[len(got)-1] != "rmdir" {
+		t.Fatalf("rmdir should be sent once, last: %v", got)
+	}
+	for _, r := range own {
+		for _, k := range got {
+			if k == "unlink:"+r {
+				t.Errorf("own record %s was unlinked before the delete: %v", r, got)
+			}
+		}
+	}
+	if l := v.trashedLinks(); len(l) != 0 {
+		t.Fatalf("records that are also in another folder were trashed: %v", l)
+	}
+	trashed := append([]string(nil), v.trashed...)
+	sort.Strings(trashed)
+	if strings.Join(trashed, ",") != strings.Join(own, ",") {
+		t.Errorf("trashed = %v, want the folder's own records %v", trashed, own)
 	}
 }
 
-func TestDeleteGuard_NoRecordElsewhere_ShortcutErrors_Refused(t *testing.T) {
+// A record only in this folder is the folder's own: no refusal, no unlink,
+// it goes to the trash with the folder. Commander has no record in two
+// folders, so the JSON listing fails and the plain one gives the sentence.
+func TestDeleteGuard_OnlyHereRecord_NoShortcutsAnywhere_FolderDeleted(t *testing.T) {
 	v := newGuardVault("R1")
-	v.elsewhere["R1"] = false // Commander prints "No ... shortcut records found"
+	v.elsewhere["R1"] = false
+	resp, cmds := runDelete(t, v, []string{"R1"})
+	assertDeletedWithOwn(t, v, resp, cmds, "R1")
+	want := "sync,get,list,shortcut,shortcut-plain,sync,get,list,shortcut,shortcut-plain,rmdir"
+	if got := strings.Join(guardKinds(cmds), ","); got != want {
+		t.Errorf("commands = %s, want %s", got, want)
+	}
+	for _, c := range cmds {
+		if strings.HasPrefix(c, "nsf-shortcut") && strings.Contains(c, fakeFolderID) {
+			t.Errorf("shortcut listing must be unfiltered: %s", c)
+		}
+	}
+}
+
+// Other folders have records in two folders; this folder's record is not
+// listed, so it is the folder's own.
+func TestDeleteGuard_OnlyHereRecord_OtherShortcutsListed_FolderDeleted(t *testing.T) {
+	v := newGuardVault("R1")
+	v.elsewhere["R1"] = false
+	v.otherShortcuts = []string{"X1", "X2"}
+	resp, cmds := runDelete(t, v, []string{"R1"})
+	assertDeletedWithOwn(t, v, resp, cmds, "R1")
+	want := "sync,get,list,shortcut,sync,get,list,shortcut,rmdir"
+	if got := strings.Join(guardKinds(cmds), ","); got != want {
+		t.Errorf("commands = %s, want %s", got, want)
+	}
+}
+
+// Links are unlinked first, the own record stays in place, then the check
+// is repeated (no record is in two folders any more, so the JSON listing
+// fails and the plain one gives the sentence) and rmdir sent last.
+func TestDeleteGuard_MixLinkedAndOwn_UnlinkLinksThenRmdir(t *testing.T) {
+	v := newGuardVault("R1", "R2", "R3")
+	v.elsewhere["R2"] = false // R2 is the folder's own
+	resp, cmds := runDelete(t, v, []string{"R1", "R2", "R3"})
+	assertDeletedWithOwn(t, v, resp, cmds, "R2")
+	want := "sync,get,list,shortcut,unlink:R1,unlink:R3,sync,get,list,shortcut,shortcut-plain,rmdir"
+	if got := strings.Join(guardKinds(cmds), ","); got != want {
+		t.Errorf("commands = %s, want %s", got, want)
+	}
+	if v.linked["R1"] || v.linked["R3"] {
+		t.Errorf("links still in the folder: %v", sortedGuardKeys(v.linked))
+	}
+}
+
+// Any answer that does not prove where the records are refuses before any
+// change: no unlink, no rmdir, nothing trashed.
+func TestDeleteGuard_ShortcutLookupNotProven_Refused(t *testing.T) {
+	invalidThen := func(second string) func(int) string {
+		return func(n int) string {
+			if n == 1 {
+				return "invalid-json"
+			}
+			return second
+		}
+	}
+	always := func(mode string) func(int) string { return func(int) string { return mode } }
+	for _, tc := range []struct {
+		name      string
+		shortcuts []string // other folders' shortcut records
+		mode      func(n int) string
+		plain     bool // a plain listing is expected after the JSON one
+	}{
+		{"queue full", nil, always("queue-full"), false},
+		{"server error", nil, always("server-error"), false},
+		{"other bad request", nil, always("bad-request-other"), false},
+		{"json null data", nil, always("null"), false},
+		{"json not a list", nil, always("garbage"), false},
+		{"json row without record_uid", []string{"X1"}, always("no-uid"), false},
+		{"json row with one folder", []string{"X1"}, always("one-folder"), false},
+		{"invalid json then plain error", nil, invalidThen("server-error"), true},
+		{"invalid json then plain other text", nil, invalidThen("plain-other"), true},
+		{"invalid json then sentence with another line", nil, invalidThen("plain-extra"), true},
+		{"invalid json then sentence with data", nil, invalidThen("plain-data"), true},
+		// Records are in two folders, but the JSON form failed anyway: the
+		// plain listing is a table, not the sentence.
+		{"invalid json while shortcuts exist", []string{"X1"}, invalidThen(""), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newGuardVault("R1", "R2")
+			v.elsewhere["R2"] = false
+			v.otherShortcuts = tc.shortcuts
+			v.shortcutMode = tc.mode
+			resp, cmds := runDelete(t, v, []string{"R1", "R2"})
+			assertNoRmdir(t, cmds)
+			assertNotDeletedError(t, resp, "could not confirm", "cannot verify which of its records")
+			if n := countCommands(cmds, newfolder.CmdNsfRm+" "); n != 0 {
+				t.Errorf("unlink sent: %v", guardKinds(cmds))
+			}
+			want := "sync,get,list,shortcut"
+			if tc.plain {
+				want += ",shortcut-plain"
+			}
+			if got := strings.Join(guardKinds(cmds), ","); got != want {
+				t.Errorf("commands = %s, want %s", got, want)
+			}
+			if len(v.trashed) != 0 || !v.exists {
+				t.Errorf("folder or records were deleted")
+			}
+		})
+	}
+}
+
+// A record of the folder listed in two other folders but not this one
+// contradicts the folder read: refused.
+func TestDeleteGuard_NotThisFolderRow_Refused(t *testing.T) {
+	v := newGuardVault("R1")
+	v.shortcutMode = func(int) string { return "not-this-folder" }
 	resp, cmds := runDelete(t, v, []string{"R1"})
 	assertNoRmdir(t, cmds)
-	assertNotDeletedError(t, resp, "could not confirm")
+	assertNotDeletedError(t, resp, "listed in other folders but not in this one")
 	if n := countCommands(cmds, newfolder.CmdNsfRm+" "); n != 0 {
 		t.Errorf("unlink sent: %v", guardKinds(cmds))
 	}
+}
+
+// The second check, after unlinking, fails: no rmdir although the links
+// are already unlinked.
+func TestDeleteGuard_SecondLookupFails_NoRmdir(t *testing.T) {
+	v := newGuardVault("R1", "R2")
+	v.elsewhere["R2"] = false
+	v.shortcutMode = func(n int) string {
+		if n >= 2 {
+			return "server-error"
+		}
+		return ""
+	}
+	resp, cmds := runDelete(t, v, []string{"R1", "R2"})
+	assertNoRmdir(t, cmds)
+	assertNotDeletedError(t, resp, "could not confirm again", "1 record(s) were unlinked")
+	if len(v.trashed) != 0 || !v.linked["R2"] {
+		t.Errorf("own record lost: trashed=%v", v.trashed)
+	}
+}
+
+// An own record linked into another folder between the two checks must not
+// go to the trash.
+func TestDeleteGuard_OwnRecordLinkedElsewhereMeanwhile_NoRmdir(t *testing.T) {
+	v := newGuardVault("R1", "R2")
+	v.elsewhere["R2"] = false
+	v.beforeShortcut = func(n int) {
+		if n == 2 {
+			v.elsewhere["R2"] = true
+		}
+	}
+	resp, cmds := runDelete(t, v, []string{"R1", "R2"})
+	assertNoRmdir(t, cmds)
+	assertNotDeletedError(t, resp, "[R2] are now also in another folder")
+}
+
+// A link whose unlink Keeper refuses stays in the folder: it never reaches
+// rmdir, even next to an own record.
+func TestDeleteGuard_LinkStillInFolder_NeverReachesRmdir(t *testing.T) {
+	v := newGuardVault("R1", "R2", "R3")
+	v.elsewhere["R2"] = false
+	v.rmDenied["R3"] = true
+	resp, cmds := runDelete(t, v, []string{"R1", "R2", "R3"})
+	assertNoRmdir(t, cmds)
+	assertNotDeletedError(t, resp, "it still holds 1 record(s) [R3] that are also in another folder", "1 record(s) were unlinked")
+	if len(v.trashed) != 0 {
+		t.Errorf("records trashed: %v", v.trashed)
+	}
+}
+
+// A record added to the folder after the first check was not checked: no
+// rmdir.
+func TestDeleteGuard_RecordAddedDuringDelete_NoRmdir(t *testing.T) {
+	v := newGuardVault("R1")
+	var once sync.Once
+	v.beforeRm = func() { once.Do(func() { v.linked["R9"] = true }) }
+	resp, cmds := runDelete(t, v, []string{"R1"})
+	assertNoRmdir(t, cmds)
+	assertNotDeletedError(t, resp, "[R9] that are also in another folder or were not checked")
 }
 
 func TestDeleteGuard_FolderAlreadyGone_Success(t *testing.T) {
@@ -416,7 +708,7 @@ func TestDeleteGuard_UnlinkFails_NoRmdir(t *testing.T) {
 	v.rmFail["R2"] = true
 	resp, cmds := runDelete(t, v, []string{"R1", "R2"})
 	assertNoRmdir(t, cmds)
-	assertNotDeletedError(t, resp, "unlinking its records failed", "1 record(s) [R2]")
+	assertNotDeletedError(t, resp, "unlinking its records that are also in another folder failed", "1 record(s) [R2]")
 	if len(v.trashed) != 0 || !v.exists {
 		t.Errorf("folder or records were deleted: exists=%v trashed=%v", v.exists, v.trashed)
 	}

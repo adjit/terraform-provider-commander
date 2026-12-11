@@ -32,7 +32,8 @@ func (r *NewFolderResource) Delete(ctx context.Context, req resource.DeleteReque
 
 	// nsf-rmdir trashes the folder with everything in it, records that are
 	// only linked here included. GuardedDeleteFolder syncs, unlinks the
-	// records, verifies the folder is empty and only then runs rmdir.
+	// records that are also in another folder, verifies that only the
+	// folder's own records remain and only then runs rmdir.
 	folderUID := state.Id.ValueString()
 	unlink := func(record string) error {
 		return folderutils.UnlinkRecordNsf(ctx, r.ApiManager, CmdNsfRm, folderUID, record)
