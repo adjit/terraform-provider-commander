@@ -5,8 +5,11 @@ package classicsharedfolder
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
+	"github.com/Keeper-Security/terraform-provider-commander/internal/provider/api"
+	commonsharedfolder "github.com/Keeper-Security/terraform-provider-commander/internal/provider/common/folders/classic_folders/shared_folder"
 	folderutils "github.com/Keeper-Security/terraform-provider-commander/internal/provider/common/folders/utils"
 	"github.com/Keeper-Security/terraform-provider-commander/internal/provider/utils"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -30,6 +33,27 @@ func (r *ClassicSharedFolderResource) Delete(ctx context.Context, req resource.D
 
 	if err := utils.SyncDown(ctx, r.ApiManager); err != nil {
 		resp.Diagnostics.AddError(utils.ErrSummarySyncDownFailed, err.Error())
+		return
+	}
+
+	// Refuse while the shared folder holds any record: classic rmdir deletes
+	// records whose only location is this folder.
+	f, err := commonsharedfolder.FetchSharedFolderByNameOrId(ctx, r.ApiManager, state.Id.ValueString())
+	if errors.Is(err, api.ErrResourceNotFound) {
+		return // already gone, after a sync that ran
+	}
+	if err != nil {
+		resp.Diagnostics.AddError(folderutils.ErrSummaryDeleteFailed, fmt.Sprintf("folder %s was NOT deleted: it could not be read to check it holds no records: %s", state.Id.ValueString(), err))
+		return
+	}
+	// For a classic shared folder Commander leaves `records` out when there
+	// are none (RecordGetUidCommand, `if sf.records:`).
+	recs := make([]string, 0, len(f.Records))
+	for _, rec := range f.Records {
+		recs = append(recs, rec.RecordUID)
+	}
+	if err := folderutils.ClassicFolderDeleteCheck(state.Id.ValueString(), recs, true); err != nil {
+		resp.Diagnostics.AddError(folderutils.ErrSummaryDeleteFailed, err.Error())
 		return
 	}
 
