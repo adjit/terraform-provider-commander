@@ -211,6 +211,11 @@ func (f *fakeKSM) apply(words []string) ksmResult {
 		}
 		a.Shares[secret] = contains(words, "--editable")
 		return ok("Successfully added secrets to app uid="+a.UID, nil)
+	case "share remove":
+		if a := f.apps[flag(words, "--app")]; a != nil {
+			delete(a.Shares, flag(words, "--secret"))
+		}
+		return ok("Successfully removed", nil)
 	}
 	return ok("done", nil)
 }
@@ -321,4 +326,28 @@ func diagText(d diag.Diagnostics) string {
 		b.WriteString(e.Summary() + ": " + e.Detail() + "\n")
 	}
 	return b.String()
+}
+
+// seedApp puts an application with shares into the vault, as an earlier apply
+// would have left it, and returns its UID.
+func (f *fakeKSM) seedApp(name string, shares map[string]bool) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextUID++
+	uid := fmt.Sprintf("APP%d", f.nextUID)
+	f.apps[uid] = &fakeApp{UID: uid, Name: name, Shares: shares, Users: map[string]bool{}}
+	return uid
+}
+
+// update runs Update from the state prior to the plan.
+func update(t *testing.T, f *fakeKSM, id, name string, prior, planned []share) *resource.UpdateResponse {
+	t.Helper()
+	r, sch, objType := newResource(t, f.start())
+	priorVal := appValue(objType, id, name, prior, nil)
+	resp := &resource.UpdateResponse{State: tfsdk.State{Schema: sch, Raw: priorVal}}
+	r.Update(context.Background(), resource.UpdateRequest{
+		Plan:  tfsdk.Plan{Schema: sch, Raw: appValue(objType, id, name, planned, nil)},
+		State: tfsdk.State{Schema: sch, Raw: priorVal},
+	}, resp)
+	return resp
 }
