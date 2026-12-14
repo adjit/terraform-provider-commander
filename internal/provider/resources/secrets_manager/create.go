@@ -28,6 +28,20 @@ func (r *SecretsManagerAppResource) Create(ctx context.Context, req resource.Cre
 		return
 	}
 
+	// Read the shares and users first, so that nothing can fail on them once
+	// the application exists.
+	var shares []ShareEntryModel
+	if !data.Shares.IsNull() && len(data.Shares.Elements()) > 0 {
+		resp.Diagnostics.Append(data.Shares.ElementsAs(ctx, &shares, false)...)
+	}
+	var emails []string
+	if !data.AppUsers.IsNull() && len(data.AppUsers.Elements()) > 0 {
+		resp.Diagnostics.Append(data.AppUsers.ElementsAs(ctx, &emails, false)...)
+	}
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	command := fmt.Sprintf("%s create '%s'", CmdPrefix, data.Name.ValueString())
 	createResp, err := r.ApiManager.ExecuteCommand(ctx, command, "Unable to create Secrets Manager application")
 	if err != nil {
@@ -45,32 +59,24 @@ func (r *SecretsManagerAppResource) Create(ctx context.Context, req resource.Cre
 	}
 	data.Id = types.StringValue(matches[1])
 
-	if !data.Shares.IsNull() && len(data.Shares.Elements()) > 0 {
-		var shares []ShareEntryModel
-		resp.Diagnostics.Append(data.Shares.ElementsAs(ctx, &shares, false)...)
-		if resp.Diagnostics.HasError() {
+	// From here the application exists in the vault. If a later step fails it
+	// is saved to state with what it really has (see saveHalfMadeApp).
+	var addedShares []ShareEntryModel
+	var addedUsers []string
+	for _, share := range shares {
+		if err := addShareToApp(ctx, r.ApiManager, data.Id.ValueString(), share); err != nil {
+			saveHalfMadeApp(ctx, r.ApiManager, resp, data, addedShares, addedUsers, err)
 			return
 		}
-		for _, share := range shares {
-			if err := addShareToApp(ctx, r.ApiManager, data.Id.ValueString(), share); err != nil {
-				resp.Diagnostics.AddError("Create Secrets Manager App Failed", err.Error())
-				return
-			}
-		}
+		addedShares = append(addedShares, share)
 	}
 
-	if !data.AppUsers.IsNull() && len(data.AppUsers.Elements()) > 0 {
-		var emails []string
-		resp.Diagnostics.Append(data.AppUsers.ElementsAs(ctx, &emails, false)...)
-		if resp.Diagnostics.HasError() {
+	for _, email := range emails {
+		if err := shareAppWithUser(ctx, r.ApiManager, data.Id.ValueString(), email); err != nil {
+			saveHalfMadeApp(ctx, r.ApiManager, resp, data, addedShares, addedUsers, err)
 			return
 		}
-		for _, email := range emails {
-			if err := shareAppWithUser(ctx, r.ApiManager, data.Id.ValueString(), email); err != nil {
-				resp.Diagnostics.AddError("Create Secrets Manager App Failed", err.Error())
-				return
-			}
-		}
+		addedUsers = append(addedUsers, email)
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
