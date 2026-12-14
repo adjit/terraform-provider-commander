@@ -70,6 +70,12 @@ func (r *SecretsManagerAppResource) Create(ctx context.Context, req resource.Cre
 		}
 		addedShares = append(addedShares, share)
 	}
+	// Commander can answer success without sharing (a secret not in its cache),
+	// so check that the shares are really there before going on.
+	if err := verifyAddedShares(ctx, r.ApiManager, data.Id.ValueString(), addedShares); err != nil {
+		saveHalfMadeApp(ctx, r.ApiManager, resp, data, addedShares, addedUsers, err)
+		return
+	}
 
 	for _, email := range emails {
 		if err := shareAppWithUser(ctx, r.ApiManager, data.Id.ValueString(), email); err != nil {

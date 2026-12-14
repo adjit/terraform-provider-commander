@@ -18,8 +18,8 @@ func TestCreate_Success_SavesEverything(t *testing.T) {
 	if st == nil || st.ID == "" || len(st.Shares) != 2 || len(st.Users) != 1 {
 		t.Fatalf("state = %+v, want the app with 2 shares and 1 user", st)
 	}
-	if f.sent("secrets-manager app get") != 0 {
-		t.Errorf("a successful create must not read the application back")
+	if n := f.sent("secrets-manager app get"); n != 1 {
+		t.Errorf("app get sent %d times, want 1 (the check after the share steps)", n)
 	}
 }
 

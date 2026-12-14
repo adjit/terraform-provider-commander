@@ -70,6 +70,7 @@ func (r *SecretsManagerAppResource) Update(ctx context.Context, req resource.Upd
 		}
 	}
 
+	var addedShares []ShareEntryModel
 	for uid, planShare := range planShares {
 		stateShare, exists := stateShares[uid]
 		if !exists {
@@ -77,12 +78,20 @@ func (r *SecretsManagerAppResource) Update(ctx context.Context, req resource.Upd
 				resp.Diagnostics.AddError("Update Secrets Manager App Failed", err.Error())
 				return
 			}
+			addedShares = append(addedShares, planShare)
 		} else if planShare.Editable.ValueBool() != stateShare.Editable.ValueBool() {
 			if err := updateSharePermission(ctx, r.ApiManager, appUID, uid, planShare.Editable.ValueBool()); err != nil {
 				resp.Diagnostics.AddError("Update Secrets Manager App Failed", err.Error())
 				return
 			}
 		}
+	}
+
+	// Commander can answer success without sharing (a secret not in its cache),
+	// so check that the shares added above are really there.
+	if err := verifyAddedShares(ctx, r.ApiManager, appUID, addedShares); err != nil {
+		resp.Diagnostics.AddError("Update Secrets Manager App Failed", err.Error())
+		return
 	}
 
 	planUsers := make(map[string]bool)
